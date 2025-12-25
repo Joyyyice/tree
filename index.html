@@ -1,31 +1,586 @@
 <!DOCTYPE html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Interactive Christmas Tree</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <style>
-      body, html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background-color: #050505; }
-      #root { width: 100%; height: 100%; }
-      /* Custom scrollbar hide */
-      ::-webkit-scrollbar { display: none; }
-    </style>
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Interactive Christmas Tree</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Babel for in-browser JSX transformation -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    body, html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background-color: #050505; }
+    #root { width: 100%; height: 100%; }
+    /* Custom scrollbar hide */
+    ::-webkit-scrollbar { display: none; }
+  </style>
   <script type="importmap">
 {
   "imports": {
-    "react/": "https://esm.sh/react@^19.2.3/",
-    "react": "https://esm.sh/react@^19.2.3",
-    "react-dom/": "https://esm.sh/react-dom@^19.2.3/",
-    "@react-three/fiber": "https://esm.sh/@react-three/fiber@^9.4.2",
-    "three": "https://esm.sh/three@^0.182.0",
-    "@react-three/drei": "https://esm.sh/@react-three/drei@^10.7.7",
-    "@react-three/postprocessing": "https://esm.sh/@react-three/postprocessing@^3.0.4"
+    "react": "https://esm.sh/react@19.2.3",
+    "react/": "https://esm.sh/react@19.2.3/",
+    "react-dom/client": "https://esm.sh/react-dom@19.2.3/client",
+    "three": "https://esm.sh/three@0.182.0",
+    "@react-three/fiber": "https://esm.sh/@react-three/fiber@9.4.2",
+    "@react-three/drei": "https://esm.sh/@react-three/drei@10.7.7",
+    "@react-three/postprocessing": "https://esm.sh/@react-three/postprocessing@3.0.4",
+    "uuid": "https://esm.sh/uuid@9.0.1",
+    "react-dom/": "https://esm.sh/react-dom@^19.2.3/"
   }
 }
 </script>
 </head>
-  <body>
-    <div id="root"></div>
-  </body>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel" data-type="module">
+    import React, { useState, useMemo, useRef, useLayoutEffect, Suspense } from 'react';
+    import { createRoot } from 'react-dom/client';
+    import { Canvas, useFrame } from '@react-three/fiber';
+    import * as THREE from 'three';
+    import { OrbitControls, Stars, PerspectiveCamera, MeshReflectorMaterial } from '@react-three/drei';
+    import { EffectComposer, Bloom, Vignette } from '@react-three/postprocessing';
+
+    // --- Components ---
+
+    // 1. TreeParticles
+    const VERTEX_SHADER_TREE = `
+      uniform float uTime;
+      attribute float aSize;
+      attribute float aSpeed;
+      attribute float aOffset;
+      attribute vec3 aColor;
+      varying vec3 vColor;
+      
+      void main() {
+        vColor = aColor;
+        vec3 pos = position;
+        
+        // Twinkling movement and breathing
+        float breathe = sin(uTime * aSpeed + aOffset) * 0.1;
+        pos.x += breathe * pos.x;
+        pos.z += breathe * pos.z;
+        pos.y += sin(uTime * 0.5 + aOffset) * 0.05;
+
+        vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+        gl_Position = projectionMatrix * mvPosition;
+        
+        // Size attenuation
+        gl_PointSize = aSize * (350.0 / -mvPosition.z);
+        
+        // Twinkle size
+        gl_PointSize *= (1.0 + sin(uTime * 3.0 + aOffset) * 0.3);
+      }
+    `;
+
+    const FRAGMENT_SHADER_TREE = `
+      varying vec3 vColor;
+      
+      void main() {
+        // Circular particle
+        float r = distance(gl_PointCoord, vec2(0.5));
+        if (r > 0.5) discard;
+        
+        // Soft glow edge
+        float glow = 1.0 - (r * 2.0);
+        glow = pow(glow, 2.0);
+
+        gl_FragColor = vec4(vColor, glow); 
+      }
+    `;
+
+    const TreeParticles = ({ palette }) => {
+      const pointsRef = useRef(null);
+      const materialRef = useRef(null);
+      const colorAttributeRef = useRef(null);
+
+      const { positions, sizes, speeds, offsets, colorIndices } = useMemo(() => {
+        const count = 4500; 
+        const positions = new Float32Array(count * 3);
+        const sizes = new Float32Array(count);
+        const speeds = new Float32Array(count);
+        const offsets = new Float32Array(count);
+        const colorIndices = new Float32Array(count);
+
+        for (let i = 0; i < count; i++) {
+          const t = i / count;
+          const angle = t * Math.PI * 30; // Spiral turns
+          
+          // Cone shape
+          const radius = 5.0 * (1 - t);
+          // Vertical position
+          const y = t * 13 - 6.5; 
+          
+          // Random spread
+          const randomRadiusOffset = (Math.random() - 0.5) * 1.0;
+          const finalRadius = radius + randomRadiusOffset;
+
+          const x = Math.cos(angle) * finalRadius;
+          const z = Math.sin(angle) * finalRadius;
+
+          positions[i * 3] = x;
+          positions[i * 3 + 1] = y;
+          positions[i * 3 + 2] = z;
+
+          sizes[i] = Math.random() * 0.6 + 0.2;
+          speeds[i] = Math.random() + 0.5;
+          offsets[i] = Math.random() * Math.PI * 2;
+          
+          colorIndices[i] = Math.floor(Math.random() * 100); 
+        }
+
+        return { positions, sizes, speeds, offsets, colorIndices };
+      }, []);
+
+      const colors = useMemo(() => {
+        const count = positions.length / 3;
+        const c = new Float32Array(count * 3);
+        const threeColors = palette.map(hex => new THREE.Color(hex));
+
+        for (let i = 0; i < count; i++) {
+          const color = threeColors[colorIndices[i] % threeColors.length];
+          c[i * 3] = color.r;
+          c[i * 3 + 1] = color.g;
+          c[i * 3 + 2] = color.b;
+        }
+        return c;
+      }, [palette, positions.length, colorIndices]);
+
+      useLayoutEffect(() => {
+        if (colorAttributeRef.current) {
+          colorAttributeRef.current.needsUpdate = true;
+        }
+      }, [colors]);
+
+      useFrame(({ clock }) => {
+        if (materialRef.current) {
+          materialRef.current.uniforms.uTime.value = clock.getElapsedTime();
+        }
+        if (pointsRef.current) {
+          pointsRef.current.rotation.y = clock.getElapsedTime() * 0.15;
+        }
+      });
+
+      const uniforms = useMemo(() => ({
+        uTime: { value: 0 },
+      }), []);
+
+      return (
+        <points ref={pointsRef}>
+          <bufferGeometry>
+            <bufferAttribute
+              attach="attributes-position"
+              count={positions.length / 3}
+              array={positions}
+              itemSize={3}
+            />
+            <bufferAttribute
+              ref={colorAttributeRef}
+              attach="attributes-aColor"
+              count={colors.length / 3}
+              array={colors}
+              itemSize={3}
+            />
+            <bufferAttribute
+              attach="attributes-aSize"
+              count={sizes.length}
+              array={sizes}
+              itemSize={1}
+            />
+            <bufferAttribute
+              attach="attributes-aSpeed"
+              count={speeds.length}
+              array={speeds}
+              itemSize={1}
+            />
+            <bufferAttribute
+              attach="attributes-aOffset"
+              count={offsets.length}
+              array={offsets}
+              itemSize={1}
+            />
+          </bufferGeometry>
+          <shaderMaterial
+            ref={materialRef}
+            vertexShader={VERTEX_SHADER_TREE}
+            fragmentShader={FRAGMENT_SHADER_TREE}
+            transparent
+            depthWrite={false}
+            blending={THREE.AdditiveBlending}
+            uniforms={uniforms}
+          />
+        </points>
+      );
+    };
+
+    // 2. Snow
+    const SNOW_VERTEX_SHADER = `
+      uniform float uTime;
+      attribute float aSize;
+      attribute float aRandom;
+      varying float vAlpha;
+      
+      void main() {
+        vec3 pos = position;
+        
+        float fallSpeed = 1.0 + aRandom * 1.5; 
+        
+        pos.y = mod(pos.y - uTime * fallSpeed, 60.0) - 30.0;
+        
+        pos.x += sin(uTime * 0.5 + aRandom * 15.0) * (0.5 + aRandom);
+        pos.z += cos(uTime * 0.3 + aRandom * 15.0) * (0.5 + aRandom);
+        
+        vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+        gl_Position = projectionMatrix * mvPosition;
+        
+        // Increased size multiplier
+        gl_PointSize = aSize * (450.0 / -mvPosition.z);
+        
+        vAlpha = 0.4 + 0.6 * sin(uTime * 2.0 + aRandom * 10.0);
+      }
+    `;
+
+    const SNOW_FRAGMENT_SHADER = `
+      varying float vAlpha;
+      
+      void main() {
+        vec2 uv = gl_PointCoord.xy - 0.5;
+        float d = length(uv);
+        
+        float alpha = 1.0 - smoothstep(0.0, 0.5, d);
+        alpha = pow(alpha, 1.5); 
+        
+        if (alpha < 0.01) discard;
+        
+        gl_FragColor = vec4(1.0, 1.0, 1.0, alpha * vAlpha);
+      }
+    `;
+
+    const Snow = () => {
+      const count = 1500;
+      const materialRef = useRef(null);
+
+      const { positions, sizes, randoms } = useMemo(() => {
+        const positions = new Float32Array(count * 3);
+        const sizes = new Float32Array(count);
+        const randoms = new Float32Array(count);
+        
+        for (let i = 0; i < count; i++) {
+          positions[i * 3] = (Math.random() - 0.5) * 80;
+          positions[i * 3 + 1] = (Math.random() - 0.5) * 60;
+          positions[i * 3 + 2] = (Math.random() - 0.5) * 80;
+          
+          sizes[i] = Math.random() * 1.7 + 0.8;
+          randoms[i] = Math.random();
+        }
+        return { positions, sizes, randoms };
+      }, []);
+
+      useFrame(({ clock }) => {
+        if (materialRef.current) {
+          materialRef.current.uniforms.uTime.value = clock.getElapsedTime();
+        }
+      });
+
+      const uniforms = useMemo(() => ({
+        uTime: { value: 0 },
+      }), []);
+
+      return (
+        <points>
+          <bufferGeometry>
+            <bufferAttribute
+              attach="attributes-position"
+              count={positions.length / 3}
+              array={positions}
+              itemSize={3}
+            />
+            <bufferAttribute
+              attach="attributes-aSize"
+              count={sizes.length}
+              array={sizes}
+              itemSize={1}
+            />
+            <bufferAttribute
+              attach="attributes-aRandom"
+              count={randoms.length}
+              array={randoms}
+              itemSize={1}
+            />
+          </bufferGeometry>
+          <shaderMaterial
+            ref={materialRef}
+            vertexShader={SNOW_VERTEX_SHADER}
+            fragmentShader={SNOW_FRAGMENT_SHADER}
+            transparent
+            depthWrite={false}
+            uniforms={uniforms}
+            blending={THREE.AdditiveBlending}
+          />
+        </points>
+      );
+    };
+
+    // 3. TopStar
+    const TopStar = () => {
+      const groupRef = useRef(null);
+      const haloRef = useRef(null);
+
+      const starGeometry = useMemo(() => {
+        const shape = new THREE.Shape();
+        const spikes = 5;
+        const outerRadius = 2.0; 
+        const innerRadius = 0.9; 
+
+        for (let i = 0; i < spikes * 2; i++) {
+          const r = i % 2 === 0 ? outerRadius : innerRadius;
+          const angle = (i / (spikes * 2)) * Math.PI * 2;
+          const x = Math.cos(angle + Math.PI / 2) * r;
+          const y = Math.sin(angle + Math.PI / 2) * r;
+          if (i === 0) shape.moveTo(x, y);
+          else shape.lineTo(x, y);
+        }
+        shape.closePath();
+
+        const extrudeSettings = {
+          depth: 0.4,
+          bevelEnabled: true,
+          bevelSegments: 2,
+          steps: 2,
+          bevelSize: 0.15,
+          bevelThickness: 0.15,
+        };
+
+        return new THREE.ExtrudeGeometry(shape, extrudeSettings);
+      }, []);
+
+      const glowTexture = useMemo(() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 128;
+        canvas.height = 128;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          const gradient = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+          gradient.addColorStop(0, 'rgba(255, 255, 220, 1)');
+          gradient.addColorStop(0.2, 'rgba(255, 220, 100, 0.8)');
+          gradient.addColorStop(0.5, 'rgba(255, 200, 0, 0.2)');
+          gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.fillStyle = gradient;
+          ctx.fillRect(0, 0, 128, 128);
+        }
+        const tex = new THREE.CanvasTexture(canvas);
+        return tex;
+      }, []);
+
+      useFrame(({ clock }) => {
+        const t = clock.getElapsedTime();
+        if (groupRef.current) {
+          groupRef.current.rotation.y = t * 0.4;
+          groupRef.current.position.y = 7.0 + Math.sin(t * 1.5) * 0.15;
+        }
+        
+        if (haloRef.current) {
+          const scale = 7.5 + Math.sin(t * 2) * 0.5;
+          haloRef.current.scale.set(scale, scale, 1);
+          haloRef.current.material.opacity = 0.6 + Math.sin(t * 3) * 0.1;
+        }
+      });
+
+      return (
+        <group position={[0, 6.8, 0]}>
+          <group ref={groupRef}>
+            <mesh geometry={starGeometry}>
+              <meshStandardMaterial
+                color="#ffdd00"
+                emissive="#ffaa00"
+                emissiveIntensity={2}
+                roughness={0.1}
+                metalness={0.8}
+              />
+            </mesh>
+          </group>
+          <sprite ref={haloRef} position={[0, 0, 0]}>
+            <spriteMaterial 
+              map={glowTexture} 
+              transparent 
+              blending={THREE.AdditiveBlending} 
+              depthWrite={false} 
+            />
+          </sprite>
+          <pointLight color="#ffccaa" intensity={5} distance={18} decay={2} />
+        </group>
+      );
+    };
+
+    // 4. Ground
+    const Ground = () => {
+      return (
+        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -6.5, 0]}>
+          <planeGeometry args={[100, 100]} />
+          <MeshReflectorMaterial
+            blur={[300, 100]}
+            resolution={1024}
+            mixBlur={1}
+            mixStrength={40}
+            roughness={1}
+            depthScale={1.2}
+            minDepthThreshold={0.4}
+            maxDepthThreshold={1.4}
+            color="#050505"
+            metalness={0.5}
+            mirror={0}
+          />
+        </mesh>
+      );
+    };
+
+    // 5. Overlay
+    const Overlay = () => {
+      const [text, setText] = useState("Merry Christmas");
+
+      return (
+        <div className="absolute top-0 left-0 w-full h-full pointer-events-none flex flex-col items-center justify-end pb-12 z-10">
+          <div className="text-center space-y-2 w-full px-4 pointer-events-auto">
+            <input
+              type="text"
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              className="w-full bg-transparent text-5xl md:text-7xl font-bold text-center border-none outline-none focus:ring-0 transition-all duration-300"
+              style={{
+                fontFamily: '"Mountains of Christmas", cursive, serif',
+                textShadow: '0 0 20px rgba(255,255,255,0.3)',
+                background: 'linear-gradient(to right, #ff5555, #ffcc00, #55ff55)',
+                WebkitBackgroundClip: 'text',
+                WebkitTextFillColor: 'transparent',
+                backgroundClip: 'text',
+                caretColor: 'white'
+              }}
+              maxLength={30}
+              spellCheck={false}
+              aria-label="Customizable Christmas Greeting"
+            />
+            <p className="text-white/80 text-sm md:text-base font-light tracking-widest uppercase animate-pulse select-none">
+              Drag to rotate • Scroll to zoom
+            </p>
+          </div>
+        </div>
+      );
+    };
+
+    // 6. ColorPicker
+    const ColorPicker = ({ palettes, activePaletteIndex, onSelect }) => {
+      return (
+        <div className="absolute bottom-6 left-6 z-20 flex flex-col gap-3 p-5 rounded-2xl bg-black/50 backdrop-blur-xl border border-white/10 shadow-[0_8px_32px_rgba(0,0,0,0.5)]">
+          <h3 className="text-white/90 text-xs font-bold uppercase tracking-[0.2em] mb-2 text-center drop-shadow-md">Theme Color</h3>
+          <div className="grid grid-cols-4 gap-4">
+            {palettes.map((palette, index) => (
+              <button
+                key={index}
+                onClick={() => onSelect(index)}
+                className={`
+                  w-12 h-12 rounded-full relative group transition-all duration-300 ease-out transform
+                  ${activePaletteIndex === index 
+                    ? 'scale-110 shadow-[0_0_15px_rgba(255,255,255,0.5)] ring-2 ring-white ring-offset-2 ring-offset-black/50' 
+                    : 'hover:scale-110 hover:shadow-lg opacity-80 hover:opacity-100'}
+                `}
+                aria-label={`Select color palette ${index + 1}`}
+              >
+                <div className="w-full h-full rounded-full overflow-hidden flex transform rotate-45 border border-white/10">
+                  {palette.map((color, i) => (
+                    <div 
+                      key={i} 
+                      style={{ backgroundColor: color }} 
+                      className="flex-1 h-full"
+                    />
+                  ))}
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+      );
+    };
+
+    // 7. App
+    const PALETTES = [
+      ['#ff0000', '#00ff00', '#ffd700', '#ffffff'], // Classic
+      ['#caf0f8', '#90e0ef', '#00b4d8', '#ffffff'], // Frozen
+      ['#cdb4db', '#ffc8dd', '#ffafcc', '#bde0fe'], // Pastel
+      ['#ffbe0b', '#fb5607', '#ff006e', '#8338ec'], // Sunset
+      ['#7b2cbf', '#9d4edd', '#e0aaff', '#ffffff'], // Royal
+      ['#ffD700', '#DAA520', '#EEE8AA', '#FAFAD2'], // Gold
+      ['#ff0000', '#ffffff', '#ff4d4d', '#f0f0f0'], // Candy Cane
+      ['#390099', '#9e0059', '#ff0054', '#ffbd00'], // Vivid
+    ];
+
+    const Scene = ({ palette }) => {
+      return (
+        <>
+          <PerspectiveCamera makeDefault position={[0, 2, 25]} fov={50} />
+          <OrbitControls 
+            enablePan={false} 
+            minPolarAngle={Math.PI / 4} 
+            maxPolarAngle={Math.PI / 2 - 0.05}
+            autoRotate
+            autoRotateSpeed={0.5}
+            zoomSpeed={0.5}
+          />
+          
+          <ambientLight intensity={0.2} />
+          <spotLight position={[10, 10, 10]} angle={0.15} penumbra={1} />
+          <pointLight position={[-10, 5, -10]} intensity={0.5} color="#5555ff" />
+          
+          <Stars radius={100} depth={50} count={5000} factor={4} saturation={0} fade speed={1} />
+          
+          <group position={[0, 0, 0]}>
+            <TreeParticles palette={palette} />
+            <TopStar />
+            <Snow />
+          </group>
+          
+          <Ground />
+
+          <EffectComposer disableNormalPass>
+            <Bloom luminanceThreshold={0.2} mipmapBlur intensity={1.5} radius={0.4} />
+            <Vignette eskil={false} offset={0.1} darkness={1.1} />
+          </EffectComposer>
+        </>
+      );
+    };
+
+    const App = () => {
+      const [activePaletteIndex, setActivePaletteIndex] = useState(0);
+
+      return (
+        <div className="relative w-full h-screen bg-[#050505]">
+          <style>
+            {`@import url('https://fonts.googleapis.com/css2?family=Mountains+of+Christmas:wght@700&display=swap');`}
+          </style>
+          
+          <Canvas dpr={[1, 2]} gl={{ antialias: false }}>
+            <Suspense fallback={null}>
+              <Scene palette={PALETTES[activePaletteIndex]} />
+            </Suspense>
+          </Canvas>
+          
+          <Overlay />
+          
+          <ColorPicker 
+            palettes={PALETTES} 
+            activePaletteIndex={activePaletteIndex} 
+            onSelect={setActivePaletteIndex} 
+          />
+        </div>
+      );
+    };
+
+    // --- Mount ---
+    const rootElement = document.getElementById('root');
+    const root = createRoot(rootElement);
+    root.render(
+      <React.StrictMode>
+        <App />
+      </React.StrictMode>
+    );
+  </script>
+</body>
 </html>
